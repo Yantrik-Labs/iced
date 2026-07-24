@@ -76,6 +76,33 @@ use std::borrow::Cow;
 use std::mem::ManuallyDrop;
 use std::slice;
 use std::sync::Arc;
+use std::sync::{Mutex, OnceLock};
+
+/// Synthetic-input hook for an embedded automation driver (e.g. an in-process
+/// MCP server): a registered closure that pushes a [`WindowEvent`] into the
+/// shell's internal event stream and wakes the loop.
+type WindowEventInjector =
+    Box<dyn Fn(winit::window::WindowId, WindowEvent) + Send + Sync>;
+
+static WINDOW_EVENT_INJECTOR: OnceLock<WindowEventInjector> = OnceLock::new();
+
+/// The most recently created window — the target of [`inject_window_event`].
+static INJECT_TARGET: Mutex<Option<winit::window::WindowId>> = Mutex::new(None);
+
+/// Injects a synthetic `WindowEvent` into the most recently created window as
+/// if the windowing system had delivered it: it flows through the same state
+/// update, conversion, and widget dispatch as real input. Returns `false`
+/// until the shell is running and a window exists.
+pub fn inject_window_event(event: WindowEvent) -> bool {
+    let Some(inject) = WINDOW_EVENT_INJECTOR.get() else {
+        return false;
+    };
+    let Some(id) = INJECT_TARGET.lock().ok().and_then(|target| *target) else {
+        return false;
+    };
+    inject(id, event);
+    true
+}
 
 /// Runs a [`Program`] with the provided settings.
 pub fn run<P>(program: P) -> Result<(), Error>
@@ -104,6 +131,18 @@ where
     let (event_sender, event_receiver) = mpsc::unbounded();
     let (proxy, worker): (Proxy<<P as Program>::Message>, _) =
         Proxy::new(event_loop.create_proxy(), event_sender.clone());
+
+    // Register the synthetic-input hook: hands `inject_window_event` a way to
+    // push `Event::Winit` into this run's stream and wake the loop. First run
+    // in the process wins.
+    {
+        let sender = event_sender.clone();
+        let waker = event_loop.create_proxy();
+        let _ = WINDOW_EVENT_INJECTOR.set(Box::new(move |id, event| {
+            let _ = sender.unbounded_send(Event::Winit(id, event));
+            waker.wake_up();
+        }));
+    }
 
     #[cfg(feature = "debug")]
     {
@@ -881,6 +920,10 @@ async fn run_instance<P>(
                 on_open,
                 resize_border,
             } => {
+                // Newest window becomes the synthetic-input target.
+                if let Ok(mut target) = INJECT_TARGET.lock() {
+                    *target = Some(window.id());
+                }
                 #[cfg(wayland_platform)]
                 platform_specific_handler.send_wayland(
                     platform_specific::Action::TrackWindow(window.clone(), id),
